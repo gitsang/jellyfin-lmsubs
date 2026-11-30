@@ -13,29 +13,100 @@ Jellyfin 语音字幕插件：**ASR 语音转写 + LLM 字幕翻译**（OpenAI C
 
 ## 1. 工作原理
 
+```mermaid
+flowchart TD
+    subgraph WEB["Jellyfin Web / 客户端"]
+        S1["编辑字幕<br/>选语言后搜索"]
+        S2["点下载某个条目"]
+        S3["设置页 Tasks 列表"]
+    end
+
+    S1 -->|"GET RemoteSearch/Subtitles/chi"| P1
+    S2 -->|"POST RemoteSearch/Subtitles/subtitleId"| G1
+    S3 -->|"GET /LmSubs/Tasks"| T1
+
+    subgraph PLUGIN["LMSubs 插件"]
+        P1["Search<br/>LmSubtitleProvider"]
+        P1 --> R1{"MediaPath 能解析<br/>出 itemId 吗"}
+        R1 -->|否| R1X["返回空列表"]
+        R1 -->|是| R2["读共享 AsrSession<br/>与各任务状态"]
+        R2 --> C1["3 个条目：Source /<br/>Translate / Bilingual"]
+        C1 --> C2["Comment 三行：<br/>ASR 状态、Translate 状态、<br/>Target 语言"]
+
+        G1["GetSubtitles"]
+        G1 --> G2{"磁盘缓存命中吗"}
+        G2 -->|是| G9["直接渲染返回<br/>零等待"]
+        G2 -->|否| G3["EnsureRunning"]
+        G3 --> G4["创建或复用任务<br/>source 或 bilingual"]
+        G4 --> G5{"该影片已有<br/>AsrSession 吗"}
+        G5 -->|"queued / running / done"| G6["复用会话"]
+        G5 -->|"不存在或已失败"| G7["新建 AsrSession"]
+        G6 --> G8["任务挂到会话上<br/>等待 Completion"]
+        G7 --> G8
+
+        T1["合并内存任务<br/>与磁盘缓存<br/>kind = asr 或 translate"]
+    end
+
+    subgraph ASR["AsrSession：每影片一次，全局串行闸门"]
+        A1["ffprobe 取时长<br/>切 chunk，默认 600s"]
+        A1 --> A2["下一个 chunk"]
+        A2 --> A3["ffmpeg 抽<br/>16kHz 单声道 mp3"]
+        A3 --> A4["POST /audio/transcriptions"]
+        A4 --> A5{"返回带<br/>时间戳吗"}
+        A5 -->|带| A6["用真实时间轴"]
+        A5 -->|"只有纯文本"| A7["ffmpeg silencedetect<br/>找语音区间"]
+        A7 --> A8["按字符比例映射到语音时间轴<br/>并吸附停顿边界"]
+        A6 --> A9["Normalize：句末标点优先切分"]
+        A8 --> A9
+        A9 --> A10["AppendChunk<br/>Progress = n / N"]
+        A10 --> A11["落盘 cues.source.json"]
+        A11 --> A2
+        A2 -->|全部 chunk 完成| A12["渲染 source.srt<br/>status = done"]
+        A2 -->|"异常或取消"| A13["status = error / cancelled<br/>只留下 cues.source.json"]
+    end
+
+    subgraph TRANSLATE["翻译任务：每影片每语言一次"]
+        B1["等下一个 chunk"]
+        B1 --> B2["取新产出的 cues"]
+        B2 --> B3["按 ContextSize<br/>token 预算组批"]
+        B3 --> B4["POST /chat/completions"]
+        B4 --> B5{"HTTP 400<br/>上下文超长吗"}
+        B5 -->|是| B6["对半拆批重试"]
+        B6 --> B4
+        B5 -->|否| B7["产出成对 cue：<br/>原文 + 译文"]
+        B7 --> B8["落盘 cues.bi-lang.json"]
+        B8 --> B1
+        B1 -->|会话结束| B9["渲染 translated.bi-lang.srt<br/>status = done"]
+    end
+
+    subgraph OUT["落盘交付"]
+        O1["Jellyfin TrySaveSubtitle<br/>字幕列表出现新轨"]
+        O2["Source：纯原文"]
+        O3["Translate：剥掉原文行"]
+        O4["Bilingual：原文 + 译文"]
+    end
+
+    G7 --> A1
+    G6 --> B1
+    G8 --> B1
+    A12 --> B9
+    G9 --> O1
+    B9 --> O1
+    O1 --> O2
+    O1 --> O3
+    O1 --> O4
 ```
-媒体详情页 → ⋮ 菜单 → 编辑字幕（Edit Subtitles）
-        │  搜索: POST Items/{id}/RemoteSearch/Subtitles/{lang}
-        ▼
-LmSubtitleProvider.Search() ──返回原文/译文/双语三条候选──► 对话框列表
-        │
-        │  点下载: POST Items/{id}/RemoteSearch/Subtitles/{subtitleId}
-        ▼
-LmSubtitleProvider.GetSubtitles(id)
-        │  全量顺序管线（0 → 片尾，按 ChunkSeconds 分段，默认 600s）
-        ▼
-ffmpeg 提取 16kHz mp3 ──► /audio/transcriptions (ASR)
-        │                              │
-        ▼                              ▼
-   原文 cues.json             /chat/completions (LLM, 滚动上下文)
-                                       │
-                                       ▼
-                     完成后返回完整 SRT → Jellyfin SubtitleManager
-                     官方落盘（媒体目录 / metadata 目录）→ 注册外部字幕流
-                                       │
-                                       ▼
-                     任意客户端字幕列表出现新轨 → 选中即完整显示
-```
+
+| 数据 | 写入时机 | 谁读取 | 对外显示 |
+| --- | --- | --- | --- |
+| `AsrSession.Progress` | 每个 chunk 完成 | 搜索、Tasks | `ASR (40%)` |
+| `cues.source.json` | 每个 chunk 完成 | 下载、REST | 可下载，部分也算 |
+| `source.srt` | 会话正常结束，或按需从 cues 渲染 | 搜索、下载 | `ASR (Completed)` |
+| `cues.bi-<lang>.json` | 每批翻译完成 | 翻译任务 | 不对外 |
+| `translated.bi-<lang>.srt` | 翻译任务结束 | 搜索、下载 | `Translate (Completed)` |
+
+因为 `source.srt` 可以按需从 cues 渲染，中途被打断的会话也会显示
+`ASR (Partial N%)`，已转写的部分依然可以下载。
 
 ## 2. 设计说明与限制
 

@@ -15,29 +15,100 @@ again never re-calls the API.
 
 ## 1. How it works
 
+```mermaid
+flowchart TD
+    subgraph WEB["Jellyfin Web / client"]
+        S1["Edit Subtitles<br/>pick language, then Search"]
+        S2["Download an entry"]
+        S3["Settings: Tasks list"]
+    end
+
+    S1 -->|"GET RemoteSearch/Subtitles/chi"| P1
+    S2 -->|"POST RemoteSearch/Subtitles/subtitleId"| G1
+    S3 -->|"GET /LmSubs/Tasks"| T1
+
+    subgraph PLUGIN["LMSubs plugin"]
+        P1["Search<br/>LmSubtitleProvider"]
+        P1 --> R1{"MediaPath resolved<br/>to an item id?"}
+        R1 -->|no| R1X["return empty list"]
+        R1 -->|yes| R2["read shared AsrSession<br/>and per-job state"]
+        R2 --> C1["3 entries: Source /<br/>Translate / Bilingual"]
+        C1 --> C2["Comment lines:<br/>ASR state, Translate state,<br/>Target language"]
+
+        G1["GetSubtitles"]
+        G1 --> G2{"disk cache hit?"}
+        G2 -->|yes| G9["render and return<br/>no waiting"]
+        G2 -->|no| G3["EnsureRunning"]
+        G3 --> G4["create or reuse job<br/>source or bilingual"]
+        G4 --> G5{"AsrSession exists<br/>for this item?"}
+        G5 -->|"queued, running, done"| G6["reuse session"]
+        G5 -->|"missing or failed"| G7["start new AsrSession"]
+        G6 --> G8["job attaches<br/>awaits Completion"]
+        G7 --> G8
+
+        T1["merge in-memory jobs<br/>with on-disk cache<br/>kind = asr or translate"]
+    end
+
+    subgraph ASR["AsrSession: once per item, serialized by a global gate"]
+        A1["ffprobe duration<br/>split into chunks, 600s default"]
+        A1 --> A2["next chunk"]
+        A2 --> A3["ffmpeg extract<br/>16 kHz mono mp3"]
+        A3 --> A4["POST /audio/transcriptions"]
+        A4 --> A5{"segments carry<br/>timestamps?"}
+        A5 -->|yes| A6["use the real timeline"]
+        A5 -->|"plain text only"| A7["ffmpeg silencedetect<br/>find speech ranges"]
+        A7 --> A8["char-proportional map onto<br/>speech timeline, snap to pauses"]
+        A6 --> A9["Normalize: split at<br/>sentence enders first"]
+        A8 --> A9
+        A9 --> A10["AppendChunk<br/>Progress = n / N"]
+        A10 --> A11["save cues.source.json"]
+        A11 --> A2
+        A2 -->|all chunks done| A12["render source.srt<br/>status = done"]
+        A2 -->|"exception or cancel"| A13["status = error / cancelled<br/>only cues.source.json remains"]
+    end
+
+    subgraph TRANSLATE["Translate job: once per item and language"]
+        B1["await next chunk"]
+        B1 --> B2["take newly produced cues"]
+        B2 --> B3["batch under the<br/>ContextSize token budget"]
+        B3 --> B4["POST /chat/completions"]
+        B4 --> B5{"HTTP 400<br/>context overflow?"}
+        B5 -->|yes| B6["halve the batch<br/>and retry"]
+        B6 --> B4
+        B5 -->|no| B7["paired cues:<br/>source plus translation"]
+        B7 --> B8["save cues.bi-lang.json"]
+        B8 --> B1
+        B1 -->|session finished| B9["render translated.bi-lang.srt<br/>status = done"]
+    end
+
+    subgraph OUT["Delivery"]
+        O1["Jellyfin TrySaveSubtitle<br/>track appears in the list"]
+        O2["Source: raw transcript"]
+        O3["Translate: first line stripped"]
+        O4["Bilingual: source plus translation"]
+    end
+
+    G7 --> A1
+    G6 --> B1
+    G8 --> B1
+    A12 --> B9
+    G9 --> O1
+    B9 --> O1
+    O1 --> O2
+    O1 --> O3
+    O1 --> O4
 ```
-Item details → ⋮ menu → Edit Subtitles
-        │  search: POST Items/{id}/RemoteSearch/Subtitles/{lang}
-        ▼
-LmSubtitleProvider.Search() ──returns source/translated/bilingual candidates──► dialog list
-        │
-        │  download: POST Items/{id}/RemoteSearch/Subtitles/{subtitleId}
-        ▼
-LmSubtitleProvider.GetSubtitles(id)
-        │  full sequential pipeline (0 → end, chunks of ChunkSeconds, default 600s)
-        ▼
-ffmpeg extracts 16 kHz mp3 ──► /audio/transcriptions (ASR)
-        │                              │
-        ▼                              ▼
-   source cues.json           /chat/completions (LLM, rolling context)
-                                       │
-                                       ▼
-                     complete SRT returned → Jellyfin SubtitleManager
-                     saves it (media dir / metadata dir) → registers external stream
-                                       │
-                                       ▼
-                     new track in any client's subtitle list → select → full display
-```
+
+| Data | Written when | Read by | Shown as |
+| --- | --- | --- | --- |
+| `AsrSession.Progress` | after every chunk | Search, Tasks | `ASR (40%)` |
+| `cues.source.json` | after every chunk | Download, REST | downloadable, partial is fine |
+| `source.srt` | session end, or rendered on demand from the cues | Search, Download | `ASR (Completed)` |
+| `cues.bi-<lang>.json` | after every translation batch | translate job | not exposed |
+| `translated.bi-<lang>.srt` | translate job end | Search, Download | `Translate (Completed)` |
+
+Because `source.srt` is rendered on demand from the cue cache, a session interrupted
+mid-way still reports `ASR (Partial N%)` and its transcript stays downloadable.
 
 ## 2. Design notes & limitations
 
