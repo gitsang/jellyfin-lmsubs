@@ -62,7 +62,8 @@ flowchart TD
         A10 --> A11["落盘 cues.source.json"]
         A11 --> A2
         A2 -->|全部 chunk 完成| A12["渲染 source.srt<br/>status = done"]
-        A2 -->|"异常或取消"| A13["status = error / cancelled<br/>只留下 cues.source.json"]
+        A2 -->|"超时：重试 3 次"| A2
+        A2 -->|"报错 / 用户取消"| A13["status = error / cancelled<br/>只留下 cues.source.json"]
     end
 
     subgraph TRANSLATE["翻译任务：每影片每语言一次"]
@@ -70,11 +71,12 @@ flowchart TD
         B1 --> B2["取新产出的 cues"]
         B2 --> B3["按 ContextSize<br/>token 预算组批"]
         B3 --> B4["POST /chat/completions"]
-        B4 --> B5{"HTTP 400<br/>上下文超长吗"}
-        B5 -->|是| B6["对半拆批重试"]
+        B4 --> B5{"是可重试的失败吗<br/>超时、429/5xx、<br/>超长或内容审核"}
+        B5 -->|"瞬时故障：退避重试 3 次"| B4
+        B5 -->|"超长 / 审核拒绝：对半拆批"| B6["对半拆批重试"]
         B6 --> B4
-        B5 -->|否| B7["产出成对 cue：<br/>原文 + 译文"]
-        B7 --> B8["落盘 cues.bi-lang.json"]
+        B5 -->|成功| B7["产出成对 cue：<br/>原文 + 译文"]
+        B7 --> B8["落盘 cues.bi-lang.json<br/>每批一次"]
         B8 --> B1
         B1 -->|会话结束| B9["渲染 translated.bi-lang.srt<br/>status = done"]
     end
@@ -102,7 +104,7 @@ flowchart TD
 | `AsrSession.Progress` | 每个 chunk 完成 | 搜索、Tasks | `ASR (40%)` |
 | `cues.source.json` | 每个 chunk 完成 | 下载、REST | 可下载，部分也算 |
 | `source.srt` | 会话正常结束，或按需从 cues 渲染 | 搜索、下载 | `ASR (Completed)` |
-| `cues.bi-<lang>.json` | 每批翻译完成 | 翻译任务 | 不对外 |
+| `cues.bi-<lang>.json` | 每批翻译完成（重试从这里续跑） | 翻译任务 | 不对外 |
 | `translated.bi-<lang>.srt` | 翻译任务结束 | 搜索、下载 | `Translate (Completed)` |
 
 因为 `source.srt` 可以按需从 cues 渲染，中途被打断的会话也会显示
@@ -116,6 +118,9 @@ flowchart TD
   后台任务不受影响继续跑；完成后字幕照样落盘注册，稍后刷新字幕列表即可看到。
 - **重复点击会防抖**：已有一个下载请求在等待时，再点下载会立即返回提示而不是
   再挂一个保存请求，不会产生重复字幕轨。
+- **失败会重试而不是从头再来**：超时或 5xx 会退避重试 3 次；供应商内容审核会
+  对半拆批重试；翻译每批都会 checkpoint，重试时从最后落盘的行继续，不重复付费。
+  已完成的转录（`source.srt`）会被复用，翻译失败不会触发第二次 ASR。
 - **日志**：全部写入 Jellyfin 服务器日志。高级设置里有插件独立的 Log level，
   设为 Debug 可打印每个 ASR 分段和每批翻译的详细过程。
 - **ASR 跨目标语言共享**：每个媒体只转写一次；再请求第二种语言时复用同一份原文

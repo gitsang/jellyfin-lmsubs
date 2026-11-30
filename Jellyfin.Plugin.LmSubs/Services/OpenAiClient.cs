@@ -15,6 +15,25 @@ public class TokenLimitException : HttpRequestException
     }
 }
 
+// Provider rejected the text itself (content moderation). Retryable only by
+// splitting the batch: a single offending line usually passes on its own,
+// and an unavoidable one falls back to the source text.
+public class ContentFilteredException : HttpRequestException
+{
+    public ContentFilteredException(string message) : base(message)
+    {
+    }
+}
+
+// Provider answered with something we cannot parse. Not a transport problem,
+// so it must not be retried blindly.
+public class TranslateResponseException : Exception
+{
+    public TranslateResponseException(string message) : base(message)
+    {
+    }
+}
+
 public class OpenAiClient
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -41,6 +60,10 @@ public class OpenAiClient
         return b + suffix;
     }
 
+    // Transport failures (timeout, reset connection, DNS blip) are retried with
+    // exponential backoff before the batch is given up on.
+    private const int MaxAttempts = 3;
+
     private HttpClient CreateClient(string apiKey, int timeoutSeconds)
     {
         var client = _httpClientFactory.CreateClient("LmSubs");
@@ -49,6 +72,27 @@ public class OpenAiClient
             string.IsNullOrWhiteSpace(apiKey) ? null : new AuthenticationHeaderValue("Bearer", apiKey);
         return client;
     }
+
+    internal static bool IsTransientStatus(int status) => status is 408 or 425 or 429 || status >= 500;
+
+    internal static bool LooksLikeContextOverflow(string body) =>
+        body.Contains("max_seq_len", StringComparison.OrdinalIgnoreCase) ||
+        body.Contains("context_length", StringComparison.OrdinalIgnoreCase) ||
+        body.Contains("context length", StringComparison.OrdinalIgnoreCase) ||
+        body.Contains("maximum context", StringComparison.OrdinalIgnoreCase) ||
+        body.Contains("too many tokens", StringComparison.OrdinalIgnoreCase) ||
+        (body.Contains("token", StringComparison.OrdinalIgnoreCase) && body.Contains("exceed", StringComparison.OrdinalIgnoreCase));
+
+    // Moderation rejections arrive as 451 or as a 400 whose body carries the
+    // provider's "prohibited or sensitive content" wording.
+    internal static bool LooksLikeContentFilter(string body) =>
+        body.Contains("prohibited", StringComparison.OrdinalIgnoreCase) ||
+        body.Contains("sensitive", StringComparison.OrdinalIgnoreCase) ||
+        body.Contains("content_policy", StringComparison.OrdinalIgnoreCase) ||
+        body.Contains("content management policy", StringComparison.OrdinalIgnoreCase);
+
+    private static Task RetryDelayAsync(int attempt, CancellationToken ct) =>
+        Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)), ct);
 
     public async Task<List<AsrSegment>> TranscribeAsync(
         string audioFilePath,
@@ -60,41 +104,67 @@ public class OpenAiClient
         var url = BuildEndpoint(config.EffectiveAsrBaseUrl, "/audio/transcriptions");
         using var client = CreateClient(config.AsrApiKey, config.RequestTimeoutSeconds);
 
-        async Task<HttpResponseMessage> PostAsync(string responseFormat)
+        async Task<(HttpResponseMessage Response, string Body)> PostAsync(string responseFormat)
         {
-            using var form = new MultipartFormDataContent();
-            var fileContent = new ByteArrayContent(await File.ReadAllBytesAsync(audioFilePath, cancellationToken).ConfigureAwait(false));
-            fileContent.Headers.ContentType = new MediaTypeHeaderValue("audio/mpeg");
-            form.Add(fileContent, "file", Path.GetFileName(audioFilePath));
-            form.Add(new StringContent(config.AsrModel), "model");
-            form.Add(new StringContent(responseFormat), "response_format");
-            if (!string.IsNullOrWhiteSpace(config.AsrLanguage))
+            for (var attempt = 1; ; attempt++)
             {
-                form.Add(new StringContent(config.AsrLanguage), "language");
-            }
+                try
+                {
+                    using var form = new MultipartFormDataContent();
+                    var fileContent = new ByteArrayContent(await File.ReadAllBytesAsync(audioFilePath, cancellationToken).ConfigureAwait(false));
+                    fileContent.Headers.ContentType = new MediaTypeHeaderValue("audio/mpeg");
+                    form.Add(fileContent, "file", Path.GetFileName(audioFilePath));
+                    form.Add(new StringContent(config.AsrModel), "model");
+                    form.Add(new StringContent(responseFormat), "response_format");
+                    if (!string.IsNullOrWhiteSpace(config.AsrLanguage))
+                    {
+                        form.Add(new StringContent(config.AsrLanguage), "language");
+                    }
 
-            if (!string.IsNullOrWhiteSpace(config.AsrPrompt))
-            {
-                form.Add(new StringContent(config.AsrPrompt), "prompt");
-            }
+                    if (!string.IsNullOrWhiteSpace(config.AsrPrompt))
+                    {
+                        form.Add(new StringContent(config.AsrPrompt), "prompt");
+                    }
 
-            return await client.PostAsync(url, form, cancellationToken).ConfigureAwait(false);
+                    var response = await client.PostAsync(url, form, cancellationToken).ConfigureAwait(false);
+                    var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                    var status = (int)response.StatusCode;
+                    if (IsTransientStatus(status) && attempt < MaxAttempts)
+                    {
+                        response.Dispose();
+                        await RetryDelayAsync(attempt, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    return (response, body);
+                }
+                catch (Exception ex) when ((ex is OperationCanceledException or HttpRequestException) &&
+                                           !cancellationToken.IsCancellationRequested && attempt < MaxAttempts)
+                {
+                    // Timeout or dropped connection: retry the chunk rather than
+                    // failing the whole transcription.
+                    await RetryDelayAsync(attempt, cancellationToken).ConfigureAwait(false);
+                }
+            }
         }
 
-        var response = await PostAsync("verbose_json").ConfigureAwait(false);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var (response, body) = await PostAsync("verbose_json").ConfigureAwait(false);
+        var status = (int)response.StatusCode;
 
         if (!response.IsSuccessStatusCode)
         {
             // Some servers reject verbose_json or the timestamps parameter; retry as plain json/text.
-            response = await PostAsync("json").ConfigureAwait(false);
-            body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            response.Dispose();
+            (response, body) = await PostAsync("json").ConfigureAwait(false);
+            status = (int)response.StatusCode;
             if (!response.IsSuccessStatusCode)
             {
-                throw new HttpRequestException($"ASR HTTP {(int)response.StatusCode}: {Truncate(body, 500)}");
+                response.Dispose();
+                throw new HttpRequestException($"ASR HTTP {status}: {Truncate(body, 500)}");
             }
         }
 
+        response.Dispose();
         var segments = ParseTranscription(body, chunkOffsetSeconds, chunkDurationSeconds);
         return segments;
     }
@@ -252,31 +322,72 @@ public class OpenAiClient
 
     private static async Task<string> ChatAsync(HttpClient client, string url, Dictionary<string, object?> payload, CancellationToken ct)
     {
-        using var req = new StringContent(JsonSerializer.Serialize(payload, JsonOpts), Encoding.UTF8, "application/json");
-        var resp = await client.PostAsync(url, req, ct).ConfigureAwait(false);
-        var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode)
+        for (var attempt = 1; ; attempt++)
         {
-            var msg = $"Translate HTTP {(int)resp.StatusCode}: {Truncate(body, 500)}";
-            // Providers report context overflow with assorted wordings; treat them all as split-and-retry.
-            if ((int)resp.StatusCode == 400 &&
-                (body.Contains("max_seq_len", StringComparison.OrdinalIgnoreCase) ||
-                 body.Contains("context_length", StringComparison.OrdinalIgnoreCase) ||
-                 body.Contains("context length", StringComparison.OrdinalIgnoreCase) ||
-                 body.Contains("maximum context", StringComparison.OrdinalIgnoreCase) ||
-                 body.Contains("too many tokens", StringComparison.OrdinalIgnoreCase) ||
-                 (body.Contains("token", StringComparison.OrdinalIgnoreCase) && body.Contains("exceed", StringComparison.OrdinalIgnoreCase))))
+            HttpResponseMessage resp;
+            string body;
+            try
             {
-                throw new TokenLimitException(msg);
+                using var req = new StringContent(JsonSerializer.Serialize(payload, JsonOpts), Encoding.UTF8, "application/json");
+                resp = await client.PostAsync(url, req, ct).ConfigureAwait(false);
+                body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && attempt < MaxAttempts)
+            {
+                // HttpClient timeout: the provider stalled. Retry instead of
+                // surfacing a cancellation the caller never asked for.
+                await RetryDelayAsync(attempt, ct).ConfigureAwait(false);
+                continue;
+            }
+            catch (HttpRequestException) when (attempt < MaxAttempts)
+            {
+                await RetryDelayAsync(attempt, ct).ConfigureAwait(false);
+                continue;
             }
 
-            throw new HttpRequestException(msg);
-        }
+            using (resp)
+            {
+                var status = (int)resp.StatusCode;
+                if (IsTransientStatus(status) && attempt < MaxAttempts)
+                {
+                    await RetryDelayAsync(attempt, ct).ConfigureAwait(false);
+                    continue;
+                }
 
-        using var doc = JsonDocument.Parse(body);
-        var choice = doc.RootElement.GetProperty("choices")[0];
-        var message = choice.GetProperty("message");
-        return message.GetProperty("content").GetString() ?? string.Empty;
+                if (!resp.IsSuccessStatusCode)
+                {
+                    var msg = $"Translate HTTP {status}: {Truncate(body, 500)}";
+                    if (status == 400 && LooksLikeContextOverflow(body))
+                    {
+                        throw new TokenLimitException(msg);
+                    }
+
+                    if (status is 451 or 403 || LooksLikeContentFilter(body))
+                    {
+                        throw new ContentFilteredException(msg);
+                    }
+
+                    throw new HttpRequestException(msg);
+                }
+
+                return ExtractContent(body, status);
+            }
+        }
+    }
+
+    private static string ExtractContent(string body, int status)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var choice = doc.RootElement.GetProperty("choices")[0];
+            var message = choice.GetProperty("message");
+            return message.GetProperty("content").GetString() ?? string.Empty;
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or IndexOutOfRangeException)
+        {
+            throw new TranslateResponseException($"Translate HTTP {status}: unexpected response shape: {Truncate(body, 300)}");
+        }
     }
 
     internal static List<string>? TryParseNumberedJson(string content, int count)

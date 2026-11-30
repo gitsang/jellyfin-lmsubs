@@ -140,6 +140,11 @@ public class SubtitleStore
     // persisted after every chunk, source.srt only at the end.
     public bool HasSourceResult(Guid itemId) => HasSourceCache(itemId) && LoadSourceCues(itemId).Count > 0;
 
+    // source.srt is only written when the ASR pass reaches the end, so its
+    // presence marks a transcript that is safe to translate without re-running
+    // transcription.
+    public bool HasRenderedSourceSrt(Guid itemId) => GetSrtKeyed(itemId, "source") != null;
+
     // Render source.srt from the cue cache on demand (partial transcripts included).
     public string? EnsureSourceSrt(Guid itemId)
     {

@@ -346,4 +346,64 @@ public class ParsingTests
         var multiline = new SubtitleCue(0, 2, "src line\ndst line 1\ndst line 2");
         Assert.Equal("dst line 1\ndst line 2", LmSubtitleProvider.TranslationOnly(multiline).Text);
     }
+
+    [Fact]
+    public void Provider_StatusClassification()
+    {
+        // Retried with backoff: rate limits and server hiccups.
+        Assert.True(OpenAiClient.IsTransientStatus(429));
+        Assert.True(OpenAiClient.IsTransientStatus(500));
+        Assert.True(OpenAiClient.IsTransientStatus(503));
+        // Not retried: a bad request stays bad, moderation is handled separately.
+        Assert.False(OpenAiClient.IsTransientStatus(400));
+        Assert.False(OpenAiClient.IsTransientStatus(401));
+        Assert.False(OpenAiClient.IsTransientStatus(451));
+    }
+
+    [Fact]
+    public void Provider_ContextOverflowDetection()
+    {
+        // The exact body SiliconFlow returns when the prompt is too long.
+        Assert.True(OpenAiClient.LooksLikeContextOverflow(
+            "{\"code\":20015,\"message\":\"number of input tokens (34737) has exceeded max_seq_len (32768) limit.\"}"));
+        Assert.True(OpenAiClient.LooksLikeContextOverflow("This model's maximum context length is 8192 tokens"));
+        Assert.False(OpenAiClient.LooksLikeContextOverflow("invalid api key"));
+    }
+
+    [Fact]
+    public void Provider_ContentFilterDetection()
+    {
+        // 451 with this wording used to kill the whole job.
+        Assert.True(OpenAiClient.LooksLikeContentFilter(
+            "{\"code\":20021,\"message\":\"It appears to contain prohibited or sensitive content. Please adjust your input and try again.\"}"));
+        Assert.True(OpenAiClient.LooksLikeContentFilter("blocked by the content management policy"));
+        Assert.False(OpenAiClient.LooksLikeContentFilter("number of input tokens exceeded max_seq_len"));
+    }
+
+    [Fact]
+    public void Resume_ContextRebuiltFromPairedCues()
+    {
+        // Paired cues are "src\\ndst"; the resume path turns the tail back into
+        // context pairs so translation continues with the same terminology.
+        var tail = new[]
+        {
+            new SubtitleCue(0, 1, "おはよう。\n早上好。"),
+            new SubtitleCue(1, 2, "はい。\n好的。"),
+            new SubtitleCue(2, 3, "まだ訳せていない。")
+        };
+
+        var context = new List<(string Src, string Dst)>();
+        for (var i = tail.Length - 1; i >= 0 && context.Count < 8; i--)
+        {
+            var nl = tail[i].Text.IndexOf('\n');
+            if (nl > 0 && nl < tail[i].Text.Length - 1)
+            {
+                context.Insert(0, (tail[i].Text[..nl], tail[i].Text[(nl + 1)..]));
+            }
+        }
+
+        Assert.Equal(2, context.Count);
+        Assert.Equal(("おはよう。", "早上好。"), context[0]);
+        Assert.Equal(("はい。", "好的。"), context[1]);
+    }
 }

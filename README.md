@@ -64,7 +64,8 @@ flowchart TD
         A10 --> A11["save cues.source.json"]
         A11 --> A2
         A2 -->|all chunks done| A12["render source.srt<br/>status = done"]
-        A2 -->|"exception or cancel"| A13["status = error / cancelled<br/>only cues.source.json remains"]
+        A2 -->|"timeout: retried 3x"| A2
+        A2 -->|"error / user cancel"| A13["status = error / cancelled<br/>only cues.source.json remains"]
     end
 
     subgraph TRANSLATE["Translate job: once per item and language"]
@@ -72,11 +73,12 @@ flowchart TD
         B1 --> B2["take newly produced cues"]
         B2 --> B3["batch under the<br/>ContextSize token budget"]
         B3 --> B4["POST /chat/completions"]
-        B4 --> B5{"HTTP 400<br/>context overflow?"}
-        B5 -->|yes| B6["halve the batch<br/>and retry"]
+        B4 --> B5{"retryable failure?<br/>timeout, 429/5xx,<br/>context or moderation"}
+        B5 -->|"transient: 3 attempts<br/>with backoff"| B4
+        B5 -->|"context or moderation:<br/>halve the batch"| B6["halve the batch<br/>and retry"]
         B6 --> B4
-        B5 -->|no| B7["paired cues:<br/>source plus translation"]
-        B7 --> B8["save cues.bi-lang.json"]
+        B5 -->|ok| B7["paired cues:<br/>source plus translation"]
+        B7 --> B8["save cues.bi-lang.json<br/>after every batch"]
         B8 --> B1
         B1 -->|session finished| B9["render translated.bi-lang.srt<br/>status = done"]
     end
@@ -104,7 +106,7 @@ flowchart TD
 | `AsrSession.Progress` | after every chunk | Search, Tasks | `ASR (40%)` |
 | `cues.source.json` | after every chunk | Download, REST | downloadable, partial is fine |
 | `source.srt` | session end, or rendered on demand from the cues | Search, Download | `ASR (Completed)` |
-| `cues.bi-<lang>.json` | after every translation batch | translate job | not exposed |
+| `cues.bi-<lang>.json` | after every translation batch (a retry resumes from here) | translate job | not exposed |
 | `translated.bi-<lang>.srt` | translate job end | Search, Download | `Translate (Completed)` |
 
 Because `source.srt` is rendered on demand from the cue cache, a session interrupted
@@ -120,6 +122,11 @@ mid-way still reports `ASR (Partial N%)` and its transcript stays downloadable.
   the subtitle is still saved and registered when done — refresh the subtitle list later.
 - **Duplicate clicks are debounced**: while a download is already waiting on a running job,
   clicking download again fails fast instead of queueing a second save (no duplicate tracks).
+- **Failures are retried, not restarted**: a timeout or a 5xx is retried 3 times with
+  backoff; provider content moderation halving the batch; and since translation is
+  checkpointed after every batch, retrying a job continues from the last saved line.
+  A finished transcript (`source.srt`) is reused, so a failed translation never
+  triggers a second ASR pass.
 - **Logging**: everything goes to the Jellyfin server log. The Advanced settings have a
   plugin-only Log level; set it to Debug to log every ASR chunk and translation batch.
 - **ASR is shared across target languages**: transcription runs once per item; requesting a

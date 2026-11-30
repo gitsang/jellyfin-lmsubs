@@ -54,6 +54,27 @@ public class AsrSession
         ChunkReady?.Invoke();
     }
 
+    // Adopt a transcript that is already complete on disk (after a restart) so
+    // translation can start immediately instead of re-running the whole ASR pass.
+    public void AdoptTranscript(List<SubtitleCue> cues)
+    {
+        lock (Cues)
+        {
+            Cues.Clear();
+            Cues.AddRange(cues);
+            ChunkCount = 1;
+            ChunksDone = 1;
+            ChunkEndCounts.Clear();
+            ChunkEndCounts.Add(Cues.Count);
+            Progress = 1;
+        }
+
+        Status = "done";
+        Stage = "Done";
+        Completion.TrySetResult();
+        ChunkReady?.Invoke();
+    }
+
     public void NotifyFinished() => ChunkReady?.Invoke();
 
     public List<SubtitleCue> SnapshotCues()
@@ -427,6 +448,23 @@ public class SubtitleService
             ItemId = itemId,
             ItemName = GetVideo(itemId).Name ?? itemId.ToString()
         };
+
+        // A finished cached transcript makes the ASR pass unnecessary: a
+        // translation that failed half-way (provider timeout, moderation) is
+        // retried against the existing cues instead of paying for transcription
+        // again. source.srt only exists once ASR ran to completion, so a
+        // half-transcribed item still gets a fresh pass.
+        var transcript = !restart && _store.HasRenderedSourceSrt(itemId)
+            ? _store.LoadSourceCues(itemId)
+            : new List<SubtitleCue>();
+        if (transcript.Count > 0)
+        {
+            _sessions[itemId] = session;
+            session.AdoptTranscript(transcript);
+            _logger.Info("LMSubs: reusing cached transcript for {Item} ({Count} cues)", session.ItemName, transcript.Count);
+            return session;
+        }
+
         _sessions[itemId] = session;
         _ = Task.Run(() => RunAsrAsync(session));
         return session;
@@ -517,6 +555,14 @@ public class SubtitleService
             _logger.Info("LMSubs: transcribed {Item} ({Chunks} chunks)", session.ItemName, session.ChunkCount);
             FinishSession(session, "done");
         }
+        catch (OperationCanceledException) when (!session.Cts.IsCancellationRequested)
+        {
+            // A request timeout is not a user cancellation: say so, so the UI
+            // does not report "Generation cancelled" for a stalled provider.
+            _logger.Error(null, "LMSubs: ASR timed out for {Item}", session.ItemName);
+            session.Error = $"ASR request timed out after {config.RequestTimeoutSeconds}s";
+            FinishSession(session, "error");
+        }
         catch (OperationCanceledException)
         {
             FinishSession(session, "cancelled");
@@ -563,6 +609,17 @@ public class SubtitleService
             var ct = job.Cts.Token;
             job.Status = "running";
 
+            // Resume from the last persisted batch: cues are saved after every
+            // batch, so a retry after a timeout must not re-translate (and
+            // re-pay for) the prefix that already succeeded.
+            if (job.Translate && TryResume(job, context, ctxMax, out var resumed))
+            {
+                finalCues = resumed;
+                translatedCount = resumed.Count;
+                job.TranslateProgress = 0;
+                _logger.Info("LMSubs: resuming {Item} ({Lang}) from line {From}", job.ItemName, job.TargetLanguage, translatedCount + 1);
+            }
+
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
@@ -600,15 +657,28 @@ public class SubtitleService
 
                     // Interpolate between the last fully translated chunk and ASR's position.
                     var span = (double)chunksDone / chunkCount - baseP;
+                    // Checkpoint after every batch, not every ASR chunk: a
+                    // timeout halfway through a long chunk must not throw away
+                    // the lines that were already paid for.
+                    var startCount = translatedCount;
                     var done = await TranslateCuesAsync(pending, job.TargetLanguage, context, ctxMax, ct,
                         fraction =>
                         {
                             job.AsrProgress = session.Progress;
                             job.TranslateProgress = Math.Min(1, baseP + Math.Max(0, span) * fraction);
-                        }, bilingual: true).ConfigureAwait(false);
-                    finalCues.AddRange(done);
-                    translatedCount = snapshot.Count;
-                    _store.SaveCues(job.ItemId, job.CacheKey, finalCues);
+                        }, bilingual: true,
+                        onBatchTranslated: (batchCues, total) =>
+                        {
+                            finalCues.AddRange(batchCues);
+                            translatedCount = startCount + total;
+                            SaveQuietly(job, finalCues);
+                        }).ConfigureAwait(false);
+                    if (translatedCount < startCount + done.Count)
+                    {
+                        finalCues.AddRange(done.Skip(translatedCount - startCount));
+                        translatedCount = startCount + done.Count;
+                        SaveQuietly(job, finalCues);
+                    }
                 }
 
                 consumedChunks = chunksDone;
@@ -655,6 +725,13 @@ public class SubtitleService
                 finalCues.Count, job.ItemName, job.TargetLanguage, job.Mode);
             Finish(job, "done");
         }
+        catch (OperationCanceledException) when (!job.Cts.IsCancellationRequested)
+        {
+            _logger.Error(null, "LMSubs: translation timed out for {Item} ({Lang}) after {Seconds}s",
+                job.ItemName, job.TargetLanguage, config.RequestTimeoutSeconds);
+            job.Error = $"Translate request timed out after {config.RequestTimeoutSeconds}s (completed lines are cached)";
+            Finish(job, "error");
+        }
         catch (OperationCanceledException)
         {
             Finish(job, "cancelled");
@@ -665,6 +742,49 @@ public class SubtitleService
             job.Error = ex.Message;
             Finish(job, "error");
         }
+    }
+
+    // Load the persisted prefix of a previous run and rebuild a short context
+    // window from it. Returns false when the cache does not line up with the
+    // current transcript (re-transcribed item), so we start from scratch.
+    private bool TryResume(GenerationJob job, List<(string Src, string Dst)> context, int ctxMax, out List<SubtitleCue> cues)
+    {
+        cues = new List<SubtitleCue>();
+        var saved = _store.LoadCues(job.ItemId, job.CacheKey);
+        if (saved.Count == 0)
+        {
+            return false;
+        }
+
+        var source = _store.LoadSourceCues(job.ItemId);
+        if (source.Count < saved.Count)
+        {
+            return false;
+        }
+
+        // Only trust a prefix whose timings still match the transcript.
+        for (var i = 0; i < saved.Count; i++)
+        {
+            if (Math.Abs(source[i].Start - saved[i].Start) > 0.001 || Math.Abs(source[i].End - saved[i].End) > 0.001)
+            {
+                return false;
+            }
+        }
+
+        cues = saved;
+
+        // Rebuild context as (src, dst) pairs from the paired "src\ndst" cues.
+        for (var i = saved.Count - 1; i >= 0 && context.Count < ctxMax; i--)
+        {
+            var text = saved[i].Text;
+            var nl = text.IndexOf('\n');
+            if (nl > 0 && nl < text.Length - 1)
+            {
+                context.Insert(0, (text[..nl], text[(nl + 1)..]));
+            }
+        }
+
+        return true;
     }
 
     private static async Task WaitForChunkAsync(AsrSession session, int chunksDone, CancellationToken ct)
@@ -687,6 +807,20 @@ public class SubtitleService
         }
 
         ct.ThrowIfCancellationRequested();
+    }
+
+    // Cache writes are best effort: a full disk must not abort a translation
+    // that is otherwise making progress.
+    private void SaveQuietly(GenerationJob job, List<SubtitleCue> cues)
+    {
+        try
+        {
+            _store.SaveCues(job.ItemId, job.CacheKey, cues);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn("LMSubs: could not checkpoint {Item} ({Lang}): {Error}", job.ItemName, job.TargetLanguage, ex.Message);
+        }
     }
 
     private static void Finish(GenerationJob job, string status)
@@ -727,7 +861,8 @@ public class SubtitleService
     private async Task<List<SubtitleCue>> TranslateCuesAsync(
         List<SubtitleCue> cues, string targetLanguage,
         List<(string Src, string Dst)> context, int ctxMax, CancellationToken ct,
-        Action<double>? onBatch = null, bool bilingual = false)
+        Action<double>? onBatch = null, bool bilingual = false,
+        Action<List<SubtitleCue>, int>? onBatchTranslated = null)
     {
         var config = Config;
         var batchSize = Math.Clamp(config.TranslateBatchSize, 1, 100);
@@ -762,12 +897,15 @@ public class SubtitleService
             _logger.Debug("LMSubs: translate batch {From}-{To}/{Total} ({Lang}) ok, ~{Tokens} tokens", offset - count + 1, offset, cues.Count, targetLanguage, fixedTokens + batchTokens);
             onBatch?.Invoke((double)offset / cues.Count);
 
+            var justTranslated = new List<SubtitleCue>(batch.Count);
             for (var i = 0; i < batch.Count; i++)
             {
                 var src = batch[i].Text;
                 var dst = i < translations.Count ? translations[i] : src;
                 var text = bilingual ? src + "\n" + dst : dst;
-                output.Add(batch[i] with { Text = text });
+                var cue = batch[i] with { Text = text };
+                output.Add(cue);
+                justTranslated.Add(cue);
 
                 if (ctxMax > 0 && !string.IsNullOrWhiteSpace(dst) && dst != src)
                 {
@@ -778,6 +916,8 @@ public class SubtitleService
                     }
                 }
             }
+
+            onBatchTranslated?.Invoke(justTranslated, output.Count);
 
             // Keep the context itself inside the budget for the next request.
             if (budget > 0)
@@ -793,7 +933,10 @@ public class SubtitleService
         return output;
     }
 
-    // On provider context-overflow errors, halve the batch and retry each half.
+    // Halve the batch and retry on provider-side rejections that a smaller
+    // request may survive: context overflow, and content moderation (one
+    // offending line poisons the whole batch). A single line that still
+    // fails keeps its source text instead of killing the job.
     private async Task<List<string>> TranslateWithSplitAsync(
         List<string> texts,
         List<(string Src, string Dst)> context,
@@ -808,17 +951,38 @@ public class SubtitleService
         catch (TokenLimitException ex) when (texts.Count > 1)
         {
             _logger.Warn("LMSubs: batch of {Count} lines exceeded the model context, splitting: {Error}", texts.Count, ex.Message);
-            var mid = texts.Count / 2;
-            var left = await TranslateWithSplitAsync(texts.Take(mid).ToList(), context, targetLanguage, config, ct).ConfigureAwait(false);
-            var right = await TranslateWithSplitAsync(texts.Skip(mid).ToList(), context, targetLanguage, config, ct).ConfigureAwait(false);
-            return left.Concat(right).ToList();
+            return await SplitAndRetryAsync(texts, context, targetLanguage, config, ct).ConfigureAwait(false);
         }
-        catch (TokenLimitException) when (texts.Count == 1)
+        catch (TokenLimitException)
         {
             // A single line still overflows (huge cue or context): drop context and retry once.
             _logger.Warn("LMSubs: single line exceeded the model context, retrying without context");
             return await _openAi.TranslateBatchAsync(texts, Array.Empty<(string Src, string Dst)>(), targetLanguage, config, ct).ConfigureAwait(false);
         }
+        catch (ContentFilteredException ex) when (texts.Count > 1)
+        {
+            _logger.Warn("LMSubs: batch of {Count} lines was rejected by the provider's content filter, splitting: {Error}", texts.Count, ex.Message);
+            return await SplitAndRetryAsync(texts, context, targetLanguage, config, ct).ConfigureAwait(false);
+        }
+        catch (ContentFilteredException ex)
+        {
+            // Unavoidable: keep the line readable by falling back to the source.
+            _logger.Warn("LMSubs: line rejected by the provider's content filter, keeping the source text: {Error}", ex.Message);
+            return texts.ToList();
+        }
+    }
+
+    private async Task<List<string>> SplitAndRetryAsync(
+        List<string> texts,
+        List<(string Src, string Dst)> context,
+        string targetLanguage,
+        PluginConfiguration config,
+        CancellationToken ct)
+    {
+        var mid = texts.Count / 2;
+        var left = await TranslateWithSplitAsync(texts.Take(mid).ToList(), context, targetLanguage, config, ct).ConfigureAwait(false);
+        var right = await TranslateWithSplitAsync(texts.Skip(mid).ToList(), context, targetLanguage, config, ct).ConfigureAwait(false);
+        return left.Concat(right).ToList();
     }
 
     public async Task<string> TranslateCachedAsync(Guid itemId, string? targetLanguage, CancellationToken ct)
