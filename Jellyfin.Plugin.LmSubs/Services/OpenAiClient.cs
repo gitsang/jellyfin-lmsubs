@@ -230,11 +230,16 @@ public class OpenAiClient
         var url = BuildEndpoint(config.EffectiveTranslateBaseUrl, "/chat/completions");
         using var client = CreateClient(config.TranslateApiKey, config.RequestTimeoutSeconds);
 
+        // One output protocol, everywhere: numbered plain-text lines. Asking for a
+        // JSON object made small models echo the input instead of translating it,
+        // and the "JSON" they then emitted leaked into the subtitle text.
         var system = new StringBuilder();
-        system.Append("You are a professional subtitle translator. Translate each numbered subtitle line into ")
-              .Append(targetLanguage).Append(". Rules: keep the numbering exactly; translate every line; ")
-              .Append("keep tone and register; do not merge, split, explain or censor; keep names consistent with the context. ")
-              .Append("Return ONLY a JSON object mapping the line number (string) to the translation, e.g. {\"1\":\"...\",\"2\":\"...\"}.");
+        system.Append("You are a professional subtitle translator. Translate every numbered line into ")
+              .Append(targetLanguage).Append(". ")
+              .Append("Reply with exactly one line per input line, formatted `N. translation`, keeping the input numbering. ")
+              .Append("Translate every line, including short interjections like \"うん。\" or \"はい。\" - never copy the source through. ")
+              .Append("Keep tone and register; do not merge, split, explain or censor. ")
+              .Append("Never output JSON, braces, quotes, notes or the original-language text.");
         if (!string.IsNullOrWhiteSpace(config.TranslateExtraPrompt))
         {
             system.Append(' ').Append(config.TranslateExtraPrompt);
@@ -244,25 +249,26 @@ public class OpenAiClient
 
         if (context.Count > 0)
         {
-            var ctxInput = new Dictionary<string, string>();
-            var ctxOutput = new Dictionary<string, string>();
-            for (var i = 0; i < context.Count; i++)
+            // Context is given in the same numbered form the answer must use, so
+            // the model has no structured payload to parrot back.
+            messages.Add(new
             {
-                ctxInput[(i + 1).ToString()] = context[i].Src;
-                ctxOutput[(i + 1).ToString()] = context[i].Dst;
-            }
-
-            messages.Add(new { role = "user", content = JsonSerializer.Serialize(ctxInput) });
-            messages.Add(new { role = "assistant", content = JsonSerializer.Serialize(ctxOutput) });
+                role = "user",
+                content = "Previously translated lines, for terminology:\n" +
+                          string.Join("\n", context.Select((p, i) => $"{i + 1}. {p.Src}"))
+            });
+            messages.Add(new
+            {
+                role = "assistant",
+                content = string.Join("\n", context.Select((p, i) => $"{i + 1}. {p.Dst}"))
+            });
         }
 
-        var input = new Dictionary<string, string>();
-        for (var i = 0; i < texts.Count; i++)
+        messages.Add(new
         {
-            input[(i + 1).ToString()] = texts[i];
-        }
-
-        messages.Add(new { role = "user", content = JsonSerializer.Serialize(input) });
+            role = "user",
+            content = string.Join("\n", texts.Select((t, i) => $"{i + 1}. {t}"))
+        });
 
         var payload = new Dictionary<string, object?>
         {
@@ -272,52 +278,154 @@ public class OpenAiClient
         };
 
         var content = await ChatAsync(client, url, payload, cancellationToken).ConfigureAwait(false);
-        var map = TryParseNumberedJson(content, texts.Count);
-        if (map != null)
+        var lines = ParseNumberedLines(content, texts.Count, strict: true);
+        if (lines != null && !LooksLeaked(lines, texts))
         {
-            return map;
+            return lines;
         }
 
+        // Retry once with a blunter instruction before falling back to per-line
+        // requests: a batch that came back echoed or in the wrong shape is
+        // usually just a prompt-following miss.
+        _logger?.Warn("LMSubs: batch of {Count} lines came back unusable, retrying with stricter instructions", texts.Count);
         messages[^1] = new
         {
             role = "user",
-            content = "Translate each line. Reply with exactly one line per input in the form `N. translation`, no extra text.\n" +
+            content = "Translate each line below into " + targetLanguage +
+                      ". Output exactly one line per input, as `N. translation`, with no other text.\n" +
+                      "Never repeat the source text and never output JSON.\n" +
                       string.Join("\n", texts.Select((t, i) => $"{i + 1}. {t}"))
         };
-        payload["response_format"] = null;
+        payload["temperature"] = 0;
         content = await ChatAsync(client, url, payload, cancellationToken).ConfigureAwait(false);
-        var lined = ParseNumberedLines(content, texts.Count);
-        if (lined != null)
+        lines = ParseNumberedLines(content, texts.Count, strict: true);
+        if (lines != null && !LooksLeaked(lines, texts))
         {
-            return lined;
+            return lines;
         }
 
+        // Last resort: translate line by line, with a system prompt that matches
+        // the single-line task (the batch prompt confuses models into emitting
+        // the numbered/JSON wrapper for a single input).
         var results = new List<string>(texts.Count);
-        foreach (var t in texts)
+        for (var i = 0; i < texts.Count; i++)
         {
+            var single = texts[i];
             try
             {
                 var singleMessages = new List<object>
                 {
-                    new { role = "system", content = system + " Reply with the translation only, no numbering." },
-                    new { role = "user", content = t }
+                    new { role = "system", content = "Translate the user's subtitle line into " + targetLanguage + ". Reply with the translation only: no numbering, no quotes, no JSON, no notes. If the line is an interjection, translate it as one." },
+                    new { role = "user", content = single }
                 };
                 var singlePayload = new Dictionary<string, object?>
                 {
                     ["model"] = config.TranslateModel,
                     ["messages"] = singleMessages,
-                    ["temperature"] = 0.2
+                    ["temperature"] = 0
                 };
                 var one = await ChatAsync(client, url, singlePayload, cancellationToken).ConfigureAwait(false);
-                results.Add(string.IsNullOrWhiteSpace(one) ? t : one.Trim());
+                var cleaned = CleanSingle(one, single);
+                results.Add(cleaned);
             }
             catch (Exception) when (!cancellationToken.IsCancellationRequested)
             {
-                results.Add(t); // keep source text rather than losing the line
+                results.Add(single); // keep source text rather than losing the line
             }
         }
 
         return results;
+    }
+
+    private LmLog? _logger;
+
+    // Set by the DI container so provider-level fallbacks are visible in the log.
+    public void AttachLogger(LmLog logger) => _logger = logger;
+
+    // A translation that merely repeats the source, or still contains a JSON
+    // wrapper, indicates the model echoed its input instead of translating.
+    internal static bool LooksLeaked(IReadOnlyList<string> translations, IReadOnlyList<string> sources)
+    {
+        for (var i = 0; i < translations.Count && i < sources.Count; i++)
+        {
+            if (IsLeakedLine(translations[i], sources[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool IsLeakedLine(string translation, string source)
+    {
+        var t = (translation ?? string.Empty).Trim();
+        if (t.Length == 0)
+        {
+            return true;
+        }
+
+        // JSON wrapper / protocol leftovers.
+        if (t.StartsWith('{') || t.StartsWith('[') || t.Contains("\":\"", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // Verbatim echo of a source line that is not already the target script.
+        if (t == source.Trim() && HasJapanese(source))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static bool HasJapanese(string s)
+    {
+        foreach (var ch in s)
+        {
+            if (ch >= '\u3040' && ch <= '\u30ff')
+            {
+                return true; // kana
+            }
+
+            if (ch >= '\u3005' && ch <= '\u3007')
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Strip wrappers a single-line answer may still carry.
+    internal static string CleanSingle(string answer, string source)
+    {
+        var t = (answer ?? string.Empty).Trim();
+        if (t.Length == 0)
+        {
+            return source;
+        }
+
+        // {"1":"..."} / {"1": "..."}
+        var map = TryParseNumberedJson(t, 1);
+        if (map != null && !string.IsNullOrWhiteSpace(map[0]))
+        {
+            t = map[0].Trim();
+        }
+        else if (t.Length > 1 && t[0] is '"' && t[^1] == '"')
+        {
+            t = t[1..^1].Trim();
+        }
+
+        // "1. ..." leftover numbering.
+        var dot = t.IndexOfAny(new[] { '.', '、' });
+        if (dot > 0 && dot <= 3 && int.TryParse(t.AsSpan(0, dot).Trim(), out _))
+        {
+            t = t[(dot + 1)..].Trim();
+        }
+
+        return IsLeakedLine(t, source) ? source : t;
     }
 
     private static async Task<string> ChatAsync(HttpClient client, string url, Dictionary<string, object?> payload, CancellationToken ct)
@@ -432,13 +540,26 @@ public class OpenAiClient
         }
     }
 
-    internal static List<string>? ParseNumberedLines(string content, int count)
+    // strict: reject anything that is not a plain "N. text" line. A JSON answer
+    // must not be scrabbled into a fake translation (that is how `{"1":"..."}`
+    // ended up inside subtitle files).
+    internal static List<string>? ParseNumberedLines(string content, int count, bool strict = false)
     {
         var dict = new Dictionary<int, string>();
-        foreach (var raw in content.Split('\n'))
+        foreach (var raw in (content ?? string.Empty).Split('\n'))
         {
             var line = raw.Trim();
-            var dot = line.IndexOfAny(new[] { '.', '、', ':', '：' });
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            if (strict && (line.StartsWith('{') || line.StartsWith('[') || line.StartsWith("```", StringComparison.Ordinal)))
+            {
+                return null;
+            }
+
+            var dot = line.IndexOfAny(new[] { '.', '、' });
             if (dot <= 0 || dot > 5)
             {
                 continue;
@@ -446,7 +567,13 @@ public class OpenAiClient
 
             if (int.TryParse(line.AsSpan(0, dot).Trim(), out var n) && n >= 1 && n <= count)
             {
-                dict[n] = line.Substring(dot + 1).Trim();
+                var text = line[(dot + 1)..].Trim();
+                if (strict && text.Length == 0)
+                {
+                    continue;
+                }
+
+                dict[n] = text;
             }
         }
 

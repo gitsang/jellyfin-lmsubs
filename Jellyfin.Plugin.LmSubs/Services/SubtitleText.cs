@@ -102,13 +102,98 @@ public static class SubtitleText
         return true;
     }
 
+    // Whisper-style ASR returns one segment per stretch of speech, so a segment
+    // followed by a long silence gets an enormous end time. Rendering that as a
+    // cue pins the line on screen through the whole pause. Estimate how long the
+    // text plausibly takes to say and cut the cue there; the silence between it
+    // and the next cue then stays empty, which is what subtitles should do.
+    internal static List<SubtitleCue> CapDurations(
+        List<SubtitleCue> cues,
+        double maxCueSeconds,
+        IReadOnlyList<(double Start, double End)>? speechRanges = null)
+    {
+        var max = Math.Clamp(maxCueSeconds, 1, 60);
+        var result = new List<SubtitleCue>(cues.Count);
+        for (var i = 0; i < cues.Count; i++)
+        {
+            var cue = cues[i];
+            var start = cue.Start;
+            var end = cue.End;
+            var nextStart = i + 1 < cues.Count ? cues[i + 1].Start : double.MaxValue;
+
+            // Never cross into the next cue.
+            end = Math.Min(end, nextStart);
+
+            // A cue must not run past the end of the speech that produced it.
+            if (speechRanges != null && speechRanges.Count > 0 &&
+                LastSpeechEndWithin(speechRanges, start, cue.End) is { } se &&
+                se > start + 0.3 && se < end)
+            {
+                end = se;
+            }
+
+            // Allow up to 1.6x the natural reading time before cutting; an ASR
+            // segment that swallowed a long silence is far past that.
+            var limit = Math.Min(max, Math.Max(EstimateSeconds(cue.Text) * 1.6, 1.5));
+            end = Math.Min(end, start + limit);
+
+            end = Math.Max(end, start + 0.3);
+            if (nextStart != double.MaxValue)
+            {
+                end = Math.Min(end, Math.Max(nextStart, start + 0.3));
+            }
+
+            result.Add(cue with { Start = start, End = end });
+        }
+
+        return result;
+    }
+
+    // End of the last speech range that starts before the cue's own end.
+    private static double? LastSpeechEndWithin(IReadOnlyList<(double Start, double End)> ranges, double start, double end)
+    {
+        double? found = null;
+        foreach (var r in ranges)
+        {
+            if (r.Start >= end)
+            {
+                break;
+            }
+
+            if (r.End > start + 0.3)
+            {
+                found = found is { } prev ? Math.Max(prev, r.End) : r.End;
+            }
+        }
+
+        return found;
+    }
+
+    // Reading-time estimate: CJK ~5.5 chars/s, Latin ~14 chars/s (roughly 750
+    // chars per minute), with a floor for very short interjections.
+    internal static double EstimateSeconds(string text)
+    {
+        var cjk = 0;
+        foreach (var ch in text)
+        {
+            if (ch >= 0x2E80 && ch <= 0xFAFF)
+            {
+                cjk++;
+            }
+        }
+
+        var other = text.Length - cjk;
+        var seconds = cjk / 5.5 + other / 14.0;
+        return Math.Clamp(seconds, 0.8, 12.0);
+    }
+
     private const string SentenceEnders = "。！？!?…";
     private const string ClauseBreaks = "，、；：,;:";
 
     public static List<SubtitleCue> Normalize(
         IEnumerable<AsrSegment> segments,
         double maxCharsPerCue = 80,
-        double maxCueSeconds = 8,
+        double maxCueSeconds = 15,
         IReadOnlyList<(double Start, double End)>? speechRanges = null)
     {
         var cues = new List<SubtitleCue>();
@@ -143,6 +228,8 @@ public static class SubtitleText
 
             if (ranges != null && ranges.Count > 0 && speechTotal > 0.5)
             {
+                // A sentence's time may span several speech ranges; a pause
+                // between them must not be counted as speaking time.
                 var charsDone = 0;
                 foreach (var piece in pieces)
                 {
@@ -182,7 +269,7 @@ public static class SubtitleText
             }
         }
 
-        return cues;
+        return CapDurations(cues, maxCueSeconds, speechRanges);
     }
 
     // Map a position on the concatenated speech timeline back to segment-relative time.

@@ -157,6 +157,7 @@ public class SubtitleService
         _openAi = openAi;
         _extractor = extractor;
         _logger = new LmLog(logger);
+        _openAi.AttachLogger(_logger);
     }
 
     private static PluginConfiguration Config =>
@@ -771,6 +772,34 @@ public class SubtitleService
             }
         }
 
+        // A cache written before the leak fix can contain JSON wrappers or
+        // verbatim echoes. Rewind to the first bad line so only that tail is
+        // re-translated instead of trusting the whole file.
+        var firstBad = -1;
+        for (var i = 0; i < saved.Count; i++)
+        {
+            var text = saved[i].Text;
+            var nl = text.IndexOf('\n');
+            var dst = nl >= 0 ? text[(nl + 1)..] : text;
+            var src = nl >= 0 ? text[..nl] : source[i].Text;
+            if (OpenAiClient.IsLeakedLine(dst, src))
+            {
+                firstBad = i;
+                break;
+            }
+        }
+
+        if (firstBad == 0)
+        {
+            return false;
+        }
+
+        if (firstBad > 0)
+        {
+            saved = saved.Take(firstBad).ToList();
+            _logger.Info("LMSubs: cached translation of {Item} ({Lang}) has an untranslated line at {Line}, re-translating from there", job.ItemName, job.TargetLanguage, firstBad + 1);
+        }
+
         cues = saved;
 
         // Rebuild context as (src, dst) pairs from the paired "src\ndst" cues.
@@ -808,6 +837,8 @@ public class SubtitleService
 
         ct.ThrowIfCancellationRequested();
     }
+
+    private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "…";
 
     // Cache writes are best effort: a full disk must not abort a translation
     // that is otherwise making progress.
@@ -902,12 +933,22 @@ public class SubtitleService
             {
                 var src = batch[i].Text;
                 var dst = i < translations.Count ? translations[i] : src;
+
+                // Never store a wrapper or a verbatim echo: it would be rendered
+                // into the subtitle and would poison the context window.
+                if (OpenAiClient.IsLeakedLine(dst, src))
+                {
+                    _logger.Warn("LMSubs: line {Line} came back untranslated, keeping the source: {Text}", offset - count + i + 1, Truncate(src, 60));
+                    dst = src;
+                }
+
                 var text = bilingual ? src + "\n" + dst : dst;
                 var cue = batch[i] with { Text = text };
                 output.Add(cue);
                 justTranslated.Add(cue);
 
-                if (ctxMax > 0 && !string.IsNullOrWhiteSpace(dst) && dst != src)
+                if (ctxMax > 0 && !string.IsNullOrWhiteSpace(dst) && dst != src &&
+                    !OpenAiClient.IsLeakedLine(dst, src))
                 {
                     context.Add((src, dst));
                     if (context.Count > ctxMax)

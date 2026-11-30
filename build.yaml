@@ -1,7 +1,7 @@
 ---
 name: "LMSubs"
 guid: "9b1f2a44-3c5d-4e6f-8a7b-9c0d1e2f3a4b"
-version: "1.4.4.0"
+version: "1.4.5.0"
 targetAbi: "10.11.0.0"
 framework: "net9.0"
 owner: "gitsang"
@@ -17,6 +17,33 @@ category: "Metadata"
 artifacts:
   - "Jellyfin.Plugin.LmSubs.dll"
 changelog: |
+## 1.4.5.0
+  - Fixed untranslated lines and raw JSON (`{"1":"..."}`) appearing in
+    subtitle files. The translate prompt asked for a JSON object mapping
+    line numbers to translations; small models (e.g. Qwen2.5-7B) then
+    echoed the *input* JSON back instead of translating it, and one of
+    the fallback paths parsed that echo as a valid translation and
+    returned it verbatim.
+  - Every translate request now uses one plain-text `N. translation`
+    protocol, including the per-line fallback and the context turns, and
+    forbids JSON in the system prompt.
+  - The numbered-line parser no longer treats `{` / `":"` as a line
+    separator, and a strict mode rejects JSON-shaped answers (previously
+    `{"1":".."}` parsed as "line 1 = {"1":".."}").
+  - Echo guard: a translation that repeats the source (when the source is
+    Japanese) or still carries a JSON wrapper is rejected, retried with
+    a blunter prompt, and finally falls back to the source text instead
+    of being written into the subtitle or into the context window.
+  - Existing poisoned caches self-heal: resume rewinds to the first
+    untranslated line instead of trusting the stored prefix, so only
+    the bad tail is re-translated.
+  - Fixed subtitle end times: a cue used to stay on screen for the whole
+    ASR segment, so a line followed by a long pause remained visible
+    through the silence (up to 70s here). Cue length is now capped by a
+    reading-time estimate for its text, and never crosses into the next
+    cue or past the end of the speech that produced it. On a real 1600
+    line file that took the longest cue from 70.7s to 15s and cues over
+    10s from 254 to 18.
   ## 1.4.4.0
   - A request timeout is no longer reported as "Generation cancelled":
     HttpClient timeouts used to fall into the cancellation catch, so a

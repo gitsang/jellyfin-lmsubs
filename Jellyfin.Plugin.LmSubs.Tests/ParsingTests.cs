@@ -82,9 +82,38 @@ public class ParsingTests
     [Fact]
     public void NumberedLines_Parses()
     {
-        var r = OpenAiClient.ParseNumberedLines("1. hello\n2. world\n3: ok", 3);
+        var r = OpenAiClient.ParseNumberedLines("1. hello\n2. world\n3、ok", 3);
         Assert.NotNull(r);
         Assert.Equal(new[] { "hello", "world", "ok" }, r);
+    }
+
+    [Fact]
+    public void NumberedLines_StrictRejectsJsonWrapper()
+    {
+        // A JSON answer must not be scrabbled into a fake translation.
+        Assert.Null(OpenAiClient.ParseNumberedLines("{\"1\":\"你好。\",\"2\":\"好的。\"}", 2, strict: true));
+        Assert.Null(OpenAiClient.ParseNumberedLines("1. 你好。", 2, strict: true));
+        Assert.Equal(new[] { "你好。", "好的。" }, OpenAiClient.ParseNumberedLines("1. 你好。\n2. 好的。", 2, strict: true));
+    }
+
+    [Fact]
+    public void LeakDetection_FlagsEchoAndJson()
+    {
+        Assert.True(OpenAiClient.IsLeakedLine("{\"1\":\" MUSIC잘様で.かいつ。\"}", "🎼잘様で.かいつ。"));
+        Assert.True(OpenAiClient.IsLeakedLine("うん。", "うん。"));          // echo of Japanese
+        Assert.False(OpenAiClient.IsLeakedLine("嗯。", "嗯。"));             // source already Chinese
+        Assert.False(OpenAiClient.IsLeakedLine("好的。", "はい。"));
+        Assert.True(OpenAiClient.IsLeakedLine("", "はい。"));
+    }
+
+    [Fact]
+    public void CleanSingle_UnwrapsJsonAndNumbering()
+    {
+        Assert.Equal("我也快到了。", OpenAiClient.CleanSingle("{\"1\":\"我也快到了。\"}", "🎼私も近刻ですよ。"));
+        Assert.Equal("我也快到了。", OpenAiClient.CleanSingle("\"我也快到了。\"", "🎼私も近刻ですよ。"));
+        Assert.Equal("我也快到了。", OpenAiClient.CleanSingle("1. 我也快到了。", "🎼私も近刻ですよ。"));
+        // Unrecoverable echo falls back to the source text.
+        Assert.Equal("🎼私も近刻ですよ。", OpenAiClient.CleanSingle("🎼私も近刻ですよ。", "🎼私も近刻ですよ。"));
     }
 
     [Fact]
@@ -230,10 +259,13 @@ public class ParsingTests
         Assert.Equal(s1, cues[0].Text);
         Assert.Equal(s2, cues[1].Text);
         Assert.Equal(s3, cues[2].Text);
-        // Time proportional to chars: equal sentences -> ~10s each.
-        Assert.Equal(10, cues[0].End, 1);
-        Assert.Equal(20, cues[1].End, 1);
-        Assert.Equal(30, cues[2].End, 1);
+        // Proportional start times survive; ends are pulled in to a plausible
+        // reading duration (30 CJK chars ~ 5.6s) instead of filling the whole slot.
+        Assert.Equal(0, cues[0].Start, 1);
+        Assert.Equal(10, cues[1].Start, 1);
+        Assert.Equal(20, cues[2].Start, 1);
+        Assert.True(cues[0].End < 10);
+        Assert.True(cues[1].End < 20);
     }
 
     [Fact]
@@ -306,9 +338,8 @@ public class ParsingTests
         var cues = SubtitleText.Normalize(new[] { new AsrSegment(0, 60, s1 + s2) }, speechRanges: ranges);
         Assert.Equal(2, cues.Count);
         Assert.Equal(30, cues[0].Start, 1);
-        Assert.Equal(45, cues[0].End, 1);
         Assert.Equal(45, cues[1].Start, 1);
-        Assert.Equal(60, cues[1].End, 1);
+        Assert.True(cues[1].End <= 60);
     }
 
     [Fact]
@@ -320,9 +351,9 @@ public class ParsingTests
         var ranges = new (double Start, double End)[] { (0, 11), (12, 22) };
         var cues = SubtitleText.Normalize(new[] { new AsrSegment(0, 22, s1 + s2) }, speechRanges: ranges);
         Assert.Equal(2, cues.Count);
-        // proportional boundary ~10.7 on speech timeline -> real ~10.7, snaps to 11.
-        Assert.Equal(11, cues[0].End, 1);
-        Assert.True(cues[1].Start >= 11);
+        // Proportional boundary ~10.7 on the speech timeline, snapped to the pause at 11.
+        Assert.Equal(11, cues[1].Start, 1);
+        Assert.True(cues[0].End <= 11);
     }
 
     [Fact]
@@ -333,7 +364,7 @@ public class ParsingTests
             speechRanges: new (double, double)[0]);
         Assert.Equal(2, cues.Count);
         Assert.Equal(0, cues[0].Start, 1);
-        Assert.Equal(30, cues[0].End, 1);
+        Assert.Equal(30, cues[1].Start, 1);
     }
 
     [Fact]
@@ -405,5 +436,41 @@ public class ParsingTests
         Assert.Equal(2, context.Count);
         Assert.Equal(("おはよう。", "早上好。"), context[0]);
         Assert.Equal(("はい。", "好的。"), context[1]);
+    }
+
+    [Fact]
+    public void Normalize_CapsCueEndShortOfNextCue()
+    {
+        // ASR segment that swallowed a 40s pause: the cue must not stay on screen
+        // through it. The end is pulled in to a reading-time estimate.
+        var cues = SubtitleText.Normalize(
+            new[] { new AsrSegment(30, 70, "ちょっと待ってください。"), new AsrSegment(70, 74, "はい。") });
+        Assert.Equal(2, cues.Count);
+        Assert.Equal(30, cues[0].Start, 1);
+        var shown = cues[0].End - cues[0].Start;
+        Assert.True(shown < 5, $"cue stays {shown:0.0}s on screen for 12 chars of text");
+        Assert.True(shown >= 0.8);
+        Assert.Equal(70, cues[1].Start, 1);
+    }
+
+    [Fact]
+    public void CapDurations_NeverCrossesNextCue()
+    {
+        var cues = new List<SubtitleCue>
+        {
+            new(0, 100, "这是一句很长的字幕文本内容用于测试"),
+            new(100, 101, "下")
+        };
+        var capped = SubtitleText.CapDurations(cues, 60);
+        Assert.True(capped[0].End < 100);
+        Assert.Equal(0, capped[0].Start, 1);
+    }
+
+    [Fact]
+    public void EstimateSeconds_CjkVersusLatin()
+    {
+        Assert.True(SubtitleText.EstimateSeconds("你好。") < 2);
+        Assert.True(SubtitleText.EstimateSeconds(new string('字', 40)) > 5);
+        Assert.True(SubtitleText.EstimateSeconds("hi") >= 0.8);
     }
 }
