@@ -90,11 +90,296 @@ public class AudioExtractor
         }
     }
 
+    // Loudness envelope (max RMS per 0.1s bucket). silencedetect with a fixed
+    // dB floor cannot separate dialogue from background music, so the timeline
+    // is derived from the envelope with an adaptive threshold instead.
+    public async Task<List<(double Time, double Rms)>> AnalyzeEnvelopeAsync(
+        string audioPath, PluginConfiguration config, CancellationToken ct)
+    {
+        try
+        {
+            var ffmpeg = ResolveFfmpegPath(config);
+            var args = $"-hide_banner -nostats -i \"{audioPath}\" " +
+                       "-af \"astats=metadata=1:reset=1:length=0.1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-\" -f null -";
+            var (code, stdout, _) = await RunAsync(ffmpeg, args, ct).ConfigureAwait(false);
+            if (code != 0 || string.IsNullOrWhiteSpace(stdout))
+            {
+                return new List<(double, double)>();
+            }
+
+            return ParseEnvelope(stdout);
+        }
+        catch
+        {
+            return new List<(double, double)>();
+        }
+    }
+
+    internal static List<(double Time, double Rms)> ParseEnvelope(string stdout)
+    {
+        var samples = new List<(double Time, double Rms)>();
+        double? t = null;
+        foreach (var raw in stdout.Split('\n'))
+        {
+            var line = raw.Trim();
+            var pt = line.IndexOf("pts_time:", StringComparison.Ordinal);
+            if (pt >= 0)
+            {
+                var rest = line.AsSpan(pt + 9).Trim();
+                var sp = rest.IndexOf(' ');
+                var num = sp > 0 ? rest[..sp] : rest;
+                if (double.TryParse(num, System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out var ts))
+                {
+                    t = ts;
+                }
+
+                continue;
+            }
+
+            var rl = line.IndexOf("RMS_level=", StringComparison.Ordinal);
+            if (rl >= 0 && t.HasValue)
+            {
+                var num = line.AsSpan(rl + 10).Trim();
+                if (double.TryParse(num, System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out var rms))
+                {
+                    samples.Add((t.Value, rms));
+                }
+            }
+        }
+
+        // Collapse to one (max) sample per 0.1s bucket so a slow frame cannot
+        // hide a short burst of speech.
+        var buckets = new SortedDictionary<long, double>();
+        foreach (var (time, rms) in samples)
+        {
+            var key = (long)Math.Round(time * 10);
+            buckets[key] = buckets.TryGetValue(key, out var cur) ? Math.Max(cur, rms) : rms;
+        }
+
+        return buckets.Select(kv => (kv.Key / 10.0, kv.Value)).ToList();
+    }
+
+    // Speech ranges from a loudness envelope, with a threshold that adapts to
+    // the recording instead of assuming a fixed noise floor.
+    internal static List<(double Start, double End)> AdaptiveSpeechRanges(
+        List<(double Time, double Rms)> envelope,
+        double minSilence = 0.45,
+        double maxRunSeconds = 10.0)
+    {
+        if (envelope.Count == 0)
+        {
+            return new List<(double, double)>();
+        }
+
+        var levels = envelope.Select(e => e.Rms).ToList();
+        var noise = Percentile(levels, 0.20);
+        var peak = Percentile(levels, 0.95);
+
+        // Place the threshold in the widest gap between noise and speech in the
+        // level histogram. A fixed offset from the noise floor can land inside a
+        // music bed that sits between the two (dialogue at -22 dB over a -38 dB
+        // bed is common), which silently classifies the dialogue as silence.
+        var threshold = Math.Clamp(GapThreshold(levels, noise, peak), -50.0, -20.0);
+
+        var runs = RunsAbove(envelope, threshold, minSilence);
+
+        // A run far longer than a sentence is almost certainly music or noise
+        // that never dropped below the global threshold. Re-split it with a
+        // threshold derived from its own distribution.
+        var result = new List<(double Start, double End)>();
+        foreach (var (a, b) in runs)
+        {
+            if (b - a <= maxRunSeconds)
+            {
+                result.Add((a, b));
+                continue;
+            }
+
+            var inner = envelope.Where(e => e.Time >= a && e.Time < b).ToList();
+            if (inner.Count < 10)
+            {
+                result.Add((a, b));
+                continue;
+            }
+
+            var innerThreshold = Math.Max(Percentile(inner.Select(e => e.Rms).ToList(), 0.60), threshold + 4.0);
+            var sub = RunsAbove(inner, innerThreshold, Math.Min(minSilence, 0.3));
+            var speech = sub.Sum(r => r.End - r.Start);
+            if (sub.Count > 0 && speech > 0.2 * (b - a))
+            {
+                result.AddRange(sub);
+            }
+            else
+            {
+                result.Add((a, b));
+            }
+        }
+
+        return result.Where(r => r.End - r.Start > 0.15).OrderBy(r => r.Start).ToList();
+    }
+
+    private static List<(double Start, double End)> RunsAbove(
+        List<(double Time, double Rms)> envelope, double threshold, double minSilence)
+    {
+        var runs = new List<(double, double)>();
+        double? open = null;
+        var silence = 0.0;
+        var step = envelope.Count > 1 ? Math.Max(0.01, envelope[1].Time - envelope[0].Time) : 0.1;
+        foreach (var (time, rms) in envelope)
+        {
+            if (rms > threshold)
+            {
+                open ??= time;
+                silence = 0;
+                continue;
+            }
+
+            if (open is null)
+            {
+                continue;
+            }
+
+            silence += step;
+            if (silence >= minSilence)
+            {
+                runs.Add((open.Value, time - silence));
+                open = null;
+            }
+        }
+
+        if (open.HasValue)
+        {
+            runs.Add((open.Value, envelope[^1].Time));
+        }
+
+        return runs.Where(r => r.Item2 > r.Item1).ToList();
+    }
+
+    // Split noise from speech on the level histogram. A fixed offset from the
+    // noise floor can land inside a music bed that sits between the two
+    // (dialogue at -22 dB over a -38 dB bed is common), which silently
+    // classifies the dialogue as silence.
+    //
+    // Two passes: a high threshold finds the loud speech population, and the
+    // final threshold is the widest empty band between the noise floor and the
+    // lowest speech peak, so a bed lower than the speech stays silence.
+    private static double GapThreshold(List<double> levels, double noise, double peak)
+    {
+        if (peak - noise < 6.0)
+        {
+            return Math.Min(peak, noise + 6.0);
+        }
+
+        // Loud pass: the top tail of the distribution is speech for sure.
+        var loud = Math.Max(noise + 0.6 * (peak - noise), Percentile(levels, 0.75));
+        var speechLevels = levels.Where(v => v >= loud).ToList();
+        var speechFloor = speechLevels.Count > 0 ? speechLevels.Min() : loud;
+
+        var threshold = FindGap(levels, noise, Math.Max(speechFloor, noise + 6.0));
+        return threshold ?? noise + 0.45 * (peak - noise);
+    }
+
+    // Midpoint of the widest empty band in [lo, hi]; null when there is none.
+    private static double? FindGap(List<double> levels, double lo, double hi)
+    {
+        if (hi - lo < 3.0)
+        {
+            return null;
+        }
+
+        const double bucket = 1.0;
+        var buckets = (int)Math.Ceiling((hi - lo) / bucket) + 1;
+        var counts = new int[buckets];
+        foreach (var v in levels)
+        {
+            if (v < lo || v > hi)
+            {
+                continue;
+            }
+
+            counts[(int)((v - lo) / bucket)]++;
+        }
+
+        // A band must be genuinely empty, not just sparsely populated.
+        var minCount = Math.Max(1, levels.Count / 200);
+
+        var bestStart = -1;
+        var bestLen = 0;
+        var runStart = -1;
+        for (var i = 0; i < buckets; i++)
+        {
+            if (counts[i] < minCount)
+            {
+                runStart = runStart < 0 ? i : runStart;
+                continue;
+            }
+
+            if (runStart >= 0)
+            {
+                // Ignore a run that starts at the very bottom: that is the noise
+                // population itself, not a separation between populations.
+                if (i - runStart > bestLen && runStart > 0)
+                {
+                    bestLen = i - runStart;
+                    bestStart = runStart;
+                }
+
+                runStart = -1;
+            }
+        }
+
+        if (runStart >= 0 && runStart > 0 && buckets - runStart > bestLen)
+        {
+            bestStart = runStart;
+            bestLen = buckets - runStart;
+        }
+
+        if (bestStart < 0 || bestLen < 2)
+        {
+            return null;
+        }
+
+        // Take the top of the band: it sits just below the speech population, so
+        // a quieter bed underneath it still counts as silence.
+        return lo + (bestStart + bestLen) * bucket - 0.5;
+    }
+
+    private static double Percentile(List<double> values, double p)
+    {
+        if (values.Count == 0)
+        {
+            return -60;
+        }
+
+        var sorted = values.OrderBy(v => v).ToList();
+        var idx = Math.Clamp((int)(p * sorted.Count), 0, sorted.Count - 1);
+        return sorted[idx];
+    }
+
     // Speech activity via ffmpeg silencedetect on the already-extracted chunk audio.
     // Returns segment-relative speech ranges; empty list = detection unavailable.
     public async Task<List<(double Start, double End)>> DetectSpeechRangesAsync(
         string audioPath, double durationSeconds, PluginConfiguration config, CancellationToken ct)
     {
+        // Preferred path: adaptive loudness envelope. A fixed dB floor cannot
+        // tell dialogue from background music, and mis-detecting a music bed as
+        // 30s of continuous speech is what put subtitles tens of seconds early.
+        try
+        {
+            var envelope = await AnalyzeEnvelopeAsync(audioPath, config, ct).ConfigureAwait(false);
+            var adaptive = AdaptiveSpeechRanges(envelope);
+            if (adaptive.Count > 0)
+            {
+                return adaptive;
+            }
+        }
+        catch
+        {
+            // fall through to silencedetect
+        }
+
         try
         {
             var ffmpeg = ResolveFfmpegPath(config);

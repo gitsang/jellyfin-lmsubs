@@ -8,6 +8,14 @@
     "category": "Metadata",
     "versions": [
       {
+        "version": "1.4.6.0",
+        "changelog": "Fix subtitle sync drift: ASR now splits on speech windows (default max 120s) instead of a fixed 600s clock, and speech detection uses an adaptive loudness threshold that no longer mistakes background music for speech. Cue starts are snapped onto their own speech.",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://github.com/gitsang/jellyfin-lmsubs/releases/download/v1.4.6.0/lmsubs_1.4.6.0.zip",
+        "checksum": "332f933bac9fbbe35bd81b5e2a8bc427",
+        "timestamp": "2026-12-08T03:33:00Z"
+      },
+      {
         "version": "1.4.5.0",
         "changelog": "Fix untranslated lines and raw JSON leaking into subtitles (the JSON-shaped prompt made small models echo the input; parsing and echo guards added, poisoned caches self-heal). Fix subtitle end times: cues are capped to a reading-time estimate and never span the following silence.",
         "targetAbi": "10.11.0.0",

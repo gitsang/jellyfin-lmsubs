@@ -504,15 +504,20 @@ public class SubtitleService
                 throw new InvalidOperationException("Cannot determine media duration (ffprobe unavailable? set the ffmpeg path in plugin settings)");
             }
 
+            // Chunk on speech activity, not on a fixed 600s clock. A provider
+            // that returns no timestamps hands back one blob of text per chunk,
+            // so timing has to be inferred from pauses; over 600s that guess is
+            // off by tens of seconds. Shorter windows keep the error local.
             var chunk = Math.Clamp(config.ChunkSeconds, 30, 3600);
-            session.ChunkCount = (int)Math.Ceiling(duration / chunk);
-            _logger.Debug("LMSubs: ASR start {Item}: {Duration:0}s, {Chunks} chunks of {Chunk}s", session.ItemName, duration, session.ChunkCount, chunk);
+            var windows = await PlanWindowsAsync(path, duration, chunk, tempDir, config, ct).ConfigureAwait(false);
+            session.ChunkCount = windows.Count;
+            _logger.Debug("LMSubs: ASR start {Item}: {Duration:0}s, {Chunks} speech windows (max {Chunk}s)",
+                session.ItemName, duration, session.ChunkCount, chunk);
 
             for (var i = 0; i < session.ChunkCount; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                var cs = (double)i * chunk;
-                var len = Math.Min(chunk, duration - cs);
+                var (cs, len) = windows[i];
                 session.Stage = $"Transcribing {fmt(cs)}–{fmt(cs + len)} ({i + 1}/{session.ChunkCount})";
 
                 var file = Path.Combine(tempDir, $"chunk_{i:0000}.mp3");
@@ -523,8 +528,8 @@ public class SubtitleService
                 {
                     segments = await _openAi.TranscribeAsync(file, cs, len, config, ct).ConfigureAwait(false);
 
-                    // Timestamp-less fallback (one segment spanning the whole chunk):
-                    // locate real speech via silence detection so timing skips pauses.
+                    // Timestamp-less provider (one segment spanning the whole chunk):
+                    // derive the timeline from the loudness envelope.
                     if (segments.Count == 1 &&
                         segments[0].StartSeconds <= cs + 0.01 &&
                         segments[0].EndSeconds >= cs + len - 0.01)
@@ -533,11 +538,11 @@ public class SubtitleService
                         if (ranges.Count > 0)
                         {
                             speechRanges = ranges.Select(r => (r.Start + cs, r.End + cs)).ToList();
-                            _logger.Debug("LMSubs: chunk {Index}: {Ranges} speech ranges via silencedetect", i + 1, ranges.Count);
+                            _logger.Debug("LMSubs: chunk {Index}: {Ranges} speech ranges", i + 1, ranges.Count);
                         }
                         else
                         {
-                            _logger.Debug("LMSubs: chunk {Index}: silencedetect unavailable, proportional timing", i + 1);
+                            _logger.Debug("LMSubs: chunk {Index}: no speech ranges, proportional timing", i + 1);
                         }
                     }
                 }
@@ -581,6 +586,76 @@ public class SubtitleService
         }
 
         static string fmt(double s) => TimeSpan.FromSeconds(s).ToString(@"hh\:mm\:ss");
+    }
+
+    // Split the media into ASR windows that respect speech boundaries. A probe
+    // pass over the whole audio yields speech runs; consecutive runs are packed
+    // up to `maxSeconds` so no window straddles a long pause, and a window is
+    // cut early when the next run would make it too long.
+    private async Task<List<(double Start, double Length)>> PlanWindowsAsync(
+        string path, double duration, int maxSeconds, string tempDir, PluginConfiguration config, CancellationToken ct)
+    {
+        var fallback = new List<(double, double)>();
+        for (var t = 0.0; t < duration; t += maxSeconds)
+        {
+            fallback.Add((t, Math.Min(maxSeconds, duration - t)));
+        }
+
+        try
+        {
+            // Probe at low bitrate: only the loudness envelope matters here.
+            var probeAudio = Path.Combine(tempDir, "probe.mp3");
+            await _extractor.ExtractAsync(path, null, 0, duration, probeAudio, config, ct).ConfigureAwait(false);
+            var envelope = await _extractor.AnalyzeEnvelopeAsync(probeAudio, config, ct).ConfigureAwait(false);
+            try { File.Delete(probeAudio); } catch { /* best effort */ }
+
+            var runs = AudioExtractor.AdaptiveSpeechRanges(envelope);
+            if (runs.Count == 0)
+            {
+                return fallback;
+            }
+
+            var windows = new List<(double, double)>();
+            var start = Math.Max(0, runs[0].Start);
+            var end = start;
+            foreach (var (a, b) in runs)
+            {
+                if (a >= duration)
+                {
+                    break;
+                }
+
+                // Adding this run would overflow the window: cut before it, at the
+                // preceding pause, so the boundary is real silence.
+                if (a - start >= maxSeconds)
+                {
+                    windows.Add((start, Math.Max(1.0, end - start)));
+                    start = a;
+                    end = Math.Min(b, duration);
+                    continue;
+                }
+
+                end = Math.Min(b, duration);
+            }
+
+            if (end > start)
+            {
+                windows.Add((start, Math.Max(1.0, end - start)));
+            }
+
+            // Guard against a pathological plan (e.g. silence-only audio).
+            var covered = windows.Sum(w => w.Item2);
+            if (windows.Count == 0 || covered < 0.05 * duration)
+            {
+                return fallback;
+            }
+
+            return windows;
+        }
+        catch
+        {
+            return fallback;
+        }
     }
 
     private static void FinishSession(AsrSession session, string status)

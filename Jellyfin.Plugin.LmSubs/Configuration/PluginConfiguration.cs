@@ -17,7 +17,10 @@ public class PluginConfiguration : BasePluginConfiguration
 
     public string AsrPrompt { get; set; } = string.Empty;
 
-    public int ChunkSeconds { get; set; } = 600;
+    // Maximum ASR window. Windows are packed on speech boundaries, so a window
+    // is usually shorter than this. Smaller windows keep timestamp-less ASR
+    // providers accurate (timing is inferred from pauses).
+    public int ChunkSeconds { get; set; } = 120;
 
     public string TranslateProvider { get; set; } = "openai";
 

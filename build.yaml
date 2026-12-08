@@ -1,7 +1,7 @@
 ---
 name: "LMSubs"
 guid: "9b1f2a44-3c5d-4e6f-8a7b-9c0d1e2f3a4b"
-version: "1.4.5.0"
+version: "1.4.6.0"
 targetAbi: "10.11.0.0"
 framework: "net9.0"
 owner: "gitsang"
@@ -17,6 +17,28 @@ category: "Metadata"
 artifacts:
   - "Jellyfin.Plugin.LmSubs.dll"
 changelog: |
+## 1.4.6.0
+  - Fixed subtitles drifting tens of seconds out of sync. Providers that
+    return no timestamps (e.g. SenseVoice on SiliconFlow) hand back one
+    blob of text per chunk, so timing was inferred by spreading characters
+    over detected "speech". Two problems compounded: the fixed -35 dB
+    silence floor classified background music as 30s of continuous
+    speech, and a 600s chunk made every character-proportional estimate
+    cumulative. A reported line was 37s early (661s instead of ~624s).
+  - ASR now splits on speech windows instead of a fixed clock: the whole
+    audio is probed once, speech runs are packed up to `ChunkSeconds`
+    (now a maximum, default 120s, was 600s) and windows are cut on real
+    pauses, so a timing guess only has to be right within one window.
+  - Speech detection uses the loudness envelope with a threshold placed in
+    the widest empty band between the noise floor and the speech
+    population, plus a second pass that re-splits runs which never drop
+    below the global threshold. On a real file this took the longest
+    "speech" run from 28.7s to 4.9s and the chunk from 64% to 24% speech.
+  - Cue starts are now snapped onto the speech that produced them (up to
+    3s forward), not just their ends clamped, so a line cannot pop up
+    during a pause.
+  - The ASR window setting is relabelled: it is a maximum, and windows are
+    cut at speech pauses.
 ## 1.4.5.0
   - Fixed untranslated lines and raw JSON (`{"1":"..."}`) appearing in
     subtitle files. The translate prompt asked for a JSON object mapping

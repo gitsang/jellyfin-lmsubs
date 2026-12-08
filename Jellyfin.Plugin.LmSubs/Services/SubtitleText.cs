@@ -137,6 +137,15 @@ public static class SubtitleText
             var limit = Math.Min(max, Math.Max(EstimateSeconds(cue.Text) * 1.6, 1.5));
             end = Math.Min(end, start + limit);
 
+            // Pull the start onto the speech that produced the line. A cue must
+            // not pop up during a pause, and clamping only the end left badly
+            // anchored cues sitting in the wrong place, just shorter.
+            if (speechRanges != null && speechRanges.Count > 0 && FirstSpeechStartWithin(speechRanges, start, end) is { } ss &&
+                ss > start && ss - start < 3.0 && end - ss >= 0.3)
+            {
+                start = ss;
+            }
+
             end = Math.Max(end, start + 0.3);
             if (nextStart != double.MaxValue)
             {
@@ -147,6 +156,27 @@ public static class SubtitleText
         }
 
         return result;
+    }
+
+    // Start of the first speech range that overlaps [start, end].
+    private static double? FirstSpeechStartWithin(IReadOnlyList<(double Start, double End)> ranges, double start, double end)
+    {
+        foreach (var r in ranges)
+        {
+            if (r.End <= start)
+            {
+                continue;
+            }
+
+            if (r.Start >= end)
+            {
+                break;
+            }
+
+            return Math.Max(r.Start, 0);
+        }
+
+        return null;
     }
 
     // End of the last speech range that starts before the cue's own end.
@@ -196,7 +226,7 @@ public static class SubtitleText
         double maxCueSeconds = 15,
         IReadOnlyList<(double Start, double End)>? speechRanges = null)
     {
-        var cues = new List<SubtitleCue>();
+        var timed = new List<(double Start, double End, string Text)>();
         foreach (var seg in segments.OrderBy(s => s.StartSeconds))
         {
             var text = seg.Text.Trim();
@@ -243,7 +273,7 @@ public static class SubtitleText
                     start = Snap(start - seg.StartSeconds, ranges, 1.5) + seg.StartSeconds;
                     end = Snap(end - seg.StartSeconds, ranges, 1.5) + seg.StartSeconds;
 
-                    cues.Add(new SubtitleCue(start, Math.Max(end, start + 0.3), piece));
+                    timed.Add((start, Math.Max(end, start + 0.3), piece));
                 }
             }
             else
@@ -253,10 +283,16 @@ public static class SubtitleText
                 {
                     var pieceSpan = Math.Max(span * piece.Length / Math.Max(totalChars, 1), 0.5);
                     var end = Math.Min(t + pieceSpan, seg.EndSeconds);
-                    cues.Add(new SubtitleCue(t, Math.Max(end, t + 0.3), piece));
+                    timed.Add((t, Math.Max(end, t + 0.3), piece));
                     t = end;
                 }
             }
+        }
+
+        var cues = timed.Select(x => new SubtitleCue(x.Start, x.End, x.Text)).ToList();
+        if (cues.Count == 0)
+        {
+            return cues;
         }
 
         // Keep cues monotonic after snapping.

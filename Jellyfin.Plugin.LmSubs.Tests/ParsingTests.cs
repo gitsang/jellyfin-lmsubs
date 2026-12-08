@@ -338,7 +338,10 @@ public class ParsingTests
         var cues = SubtitleText.Normalize(new[] { new AsrSegment(0, 60, s1 + s2) }, speechRanges: ranges);
         Assert.Equal(2, cues.Count);
         Assert.Equal(30, cues[0].Start, 1);
-        Assert.Equal(45, cues[1].Start, 1);
+        Assert.True(cues[0].End <= 46);
+        // Starts may move forward onto a burst, never backward past the pause.
+        Assert.True(cues[1].Start >= 44);
+        Assert.True(cues[1].Start <= 60);
         Assert.True(cues[1].End <= 60);
     }
 
@@ -352,8 +355,12 @@ public class ParsingTests
         var cues = SubtitleText.Normalize(new[] { new AsrSegment(0, 22, s1 + s2) }, speechRanges: ranges);
         Assert.Equal(2, cues.Count);
         // Proportional boundary ~10.7 on the speech timeline, snapped to the pause at 11.
-        Assert.Equal(11, cues[1].Start, 1);
-        Assert.True(cues[0].End <= 11);
+        // The second cue is snapped forward onto its own burst (which starts at
+        // 12) instead of sitting in the pause, and ends are cut to a reading
+        // time estimate so the line does not linger.
+        Assert.Equal(12, cues[1].Start, 1);
+        Assert.True(cues[0].End <= 11.5);
+        Assert.True(cues[1].End < 22);
     }
 
     [Fact]
@@ -472,5 +479,68 @@ public class ParsingTests
         Assert.True(SubtitleText.EstimateSeconds("你好。") < 2);
         Assert.True(SubtitleText.EstimateSeconds(new string('字', 40)) > 5);
         Assert.True(SubtitleText.EstimateSeconds("hi") >= 0.8);
+    }
+
+    [Fact]
+    public void Adaptive_Ranges_RejectsMusicBed()
+    {
+        // A music bed at -38 dB never drops below a fixed -35 dB floor, which used
+        // to report one 30s "speech" run. The adaptive threshold lands between the
+        // bed and the dialogue, so only the dialogue is speech.
+        var env = new List<(double Time, double Rms)>();
+        for (var i = 0; i < 300; i++)
+        {
+            var t = i * 0.1;
+            double rms;
+            if (t < 10) rms = -55;                                  // room tone
+            else if (t < 20) rms = i % 3 == 0 ? -55 : -22;          // dialogue
+            else if (t < 50) rms = -38;                             // music bed only
+            else rms = i % 3 == 0 ? -55 : -22;                      // dialogue
+            env.Add((t, rms));
+        }
+
+        var ranges = AudioExtractor.AdaptiveSpeechRanges(env);
+        Assert.NotEmpty(ranges);
+        Assert.All(ranges, r => Assert.True(r.End - r.Start <= 10.5, $"run {r.Start}-{r.End} too long"));
+        // Dialogue starts at 10s and resumes at 50s (the first run merges across
+        // the bed because they are only 0.5 dB apart).
+        Assert.Contains(ranges, r => r.Start >= 9.5 && r.Start <= 11);
+        // The bed on its own is not speech.
+        Assert.DoesNotContain(ranges, r => r.Start >= 21 && r.Start <= 48 && r.End - r.Start > 3);
+    }
+
+    [Fact]
+    public void Adaptive_Ranges_SplitsRunWithInnerThreshold()
+    {
+        // Uniform loud block: must be re-split by its own statistics, not reported
+        // as one minute-long "speech" stretch.
+        var env = new List<(double Time, double Rms)>();
+        for (var i = 0; i < 600; i++)
+        {
+            var t = i * 0.1;
+            env.Add((t, -30 + 6 * Math.Sin(t)));   // never drops below -36
+        }
+
+        var ranges = AudioExtractor.AdaptiveSpeechRanges(env);
+        Assert.NotEmpty(ranges);
+        Assert.True(ranges.Max(r => r.End - r.Start) <= 12, "long uniform block was not re-split");
+    }
+
+    [Fact]
+    public void ParseEnvelope_ReadsAstatsOutput()
+    {
+        var stdout = """
+            frame:0    pts:0       pts_time:0
+            lavfi.astats.Overall.RMS_level=-48.753290
+            frame:1    pts:47      pts_time:0.0029375
+            lavfi.astats.Overall.RMS_level=-40.000000
+            frame:2    pts:94      pts_time:0.104
+            lavfi.astats.Overall.RMS_level=-22.500000
+            """;
+        var env = AudioExtractor.ParseEnvelope(stdout);
+        Assert.Equal(2, env.Count);
+        Assert.Equal(0, env[0].Time, 1);
+        Assert.Equal(-40, env[0].Rms, 1);       // max per 0.1s bucket
+        Assert.Equal(-22.5, env[1].Rms, 1);
     }
 }
